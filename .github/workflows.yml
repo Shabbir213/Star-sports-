@@ -1,0 +1,1252 @@
+// New Design / New Order — Multi-Item Designer Studio Window.
+// Workflow:
+// 1. Select existing Client (Party) or Add New Client + Order Article No.
+// 2. Add multiple items (Shirts, Trousers, Caps, etc.) in one order.
+// 3. Upload Design Image FIRST (Drag & Drop or File Picker) to unlock item properties.
+// 4. Configure properties via dropdowns (Fabric, GSM, Print/Sublimation, Front/Back Area, etc.).
+//    For Shirts: enter Full, Half, and 3/4 (Quarter) sleeve quantities per size in one matrix.
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { FieldOrderCard } from "./FieldInbox";
+import type { InboxOrder } from "../../lib/fieldApi";
+import Modal from "../../components/Modal";
+import { Bi, BiStack, FieldLabel } from "../../components/Bi";
+import { L, OL } from "../../lib/labels";
+import {
+  CAT,
+  addOnsFor,
+  allowsNeck,
+  areasFor,
+  en,
+  fabricLine,
+  needsNeck,
+  needsSleeve,
+} from "../../lib/catalog";
+import { createOrder, listMyProjects } from "../../lib/projectsApi";
+import type { Project } from "../../types";
+
+const MAX_FILE_MB = 10;
+const ALLOWED_TYPES = ["image/jpeg", "image/png", "application/pdf"];
+const selectCls =
+  "w-full rounded-xl border-2 border-slate-300 bg-white px-3 py-2.5 text-base font-medium outline-none focus:border-indigo-600";
+const inputCls =
+  "w-full rounded-xl border-2 border-slate-300 px-3 py-2.5 text-base outline-none focus:border-indigo-600";
+
+const SHIRT_MULTI_SLEEVES = ["FULL", "HALF", "THREE_QUARTER"] as const;
+
+interface CustomRow {
+  chest: string;
+  length: string;
+  qty: string;
+}
+
+interface OrderItemDraft {
+  uid: string;
+  product: string;
+  // Design uploaded FIRST before configuring properties
+  file: File | null;
+  preview: string | null;
+  // Dropdown properties
+  fabric: string;
+  gsmMode: "GSM" | "QUALITY";
+  gsm: number | null;
+  quality: string | null;
+  neck: string;
+  sleeve: string; // Used for non-SHIRT sleeve products (e.g. UPPER, HOODIE)
+  print: string;
+  area: string;
+  addOns: string[];
+  colour: string;
+  stitching: string;
+  chart: string;
+  // Standard sizes (for non-shirt items)
+  qty: Record<string, string>;
+  // Multi-sleeve x size matrix (for SHIRT items: sleeveCode -> size -> qty)
+  shirtSleeveQty: Record<string, Record<string, string>>;
+  custom: CustomRow[];
+}
+
+interface Props {
+  onClose: () => void;
+  onCreated: (p: Project) => void;
+  fieldOrder?: InboxOrder | null;
+}
+
+function makeBlankItem(preset?: Partial<OrderItemDraft>): OrderItemDraft {
+  return {
+    uid: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    product: preset?.product ?? "",
+    file: null,
+    preview: null,
+    fabric: preset?.fabric ?? "",
+    gsmMode: "GSM",
+    gsm: null,
+    quality: null,
+    neck: "",
+    sleeve: "",
+    print: preset?.print ?? "",
+    area: "",
+    addOns: [],
+    colour: "",
+    stitching: "",
+    chart: preset?.product === "TROUSER" || preset?.product === "NIKAR" ? "TROUSER" : "SHIRT",
+    qty: {},
+    shirtSleeveQty: { FULL: {}, HALF: {}, THREE_QUARTER: {} },
+    custom: [{ chest: "", length: "", qty: "" }],
+  };
+}
+
+export default function CreateProjectForm({ onClose, onCreated, fieldOrder = null }: Props) {
+  // ---- Step 1: Client & Order Header ----
+  const [existingClients, setExistingClients] = useState<string[]>([]);
+  const [clientMode, setClientMode] = useState<"SELECT" | "NEW">(
+    fieldOrder?.teamName ? "NEW" : "SELECT"
+  );
+  const [teamName, setTeamName] = useState(fieldOrder?.teamName ?? "");
+  const [baseArticleNo, setBaseArticleNo] = useState("");
+  const [clientConfirmed, setClientConfirmed] = useState(Boolean(fieldOrder?.teamName));
+
+  // ---- Step 2+: Multi-Item Order State ----
+  const [items, setItems] = useState<OrderItemDraft[]>(() => [
+    makeBlankItem({
+      product: fieldOrder?.product ?? "",
+      fabric: fieldOrder?.fabric ?? "",
+      print: fieldOrder?.printWork ?? "",
+    }),
+  ]);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [dragOverUid, setDragOverUid] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveProgress, setSaveProgress] = useState("");
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  // Load known client/party names from existing designer orders for quick selection
+  useEffect(() => {
+    listMyProjects()
+      .then((list) => {
+        const names = Array.from(
+          new Set(list.map((p) => p.teamName?.trim()).filter((x): x is string => Boolean(x)))
+        ).sort((a, b) => a.localeCompare(b));
+        setExistingClients(names);
+        if (names.length === 0 && !fieldOrder?.teamName) {
+          setClientMode("NEW");
+        }
+      })
+      .catch(() => {
+        if (!fieldOrder?.teamName) setClientMode("NEW");
+      });
+  }, [fieldOrder]);
+
+  // Revoke object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const it of itemsRef.current) {
+        if (it.preview) URL.revokeObjectURL(it.preview);
+      }
+    };
+  }, []);
+
+  const current = items[Math.min(activeIdx, items.length - 1)];
+
+  function updateItem(uid: string, patch: Partial<OrderItemDraft>) {
+    setError("");
+    setItems((prev) => prev.map((it) => (it.uid === uid ? { ...it, ...patch } : it)));
+  }
+
+  function changeProduct(uid: string, product: string) {
+    setError("");
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.uid !== uid || it.product === product) return it;
+        return {
+          ...it,
+          product,
+          area: "",
+          addOns: [],
+          neck: allowsNeck(product) ? it.neck : "",
+          sleeve: needsSleeve(product) ? it.sleeve : "",
+          chart: product === "TROUSER" || product === "NIKAR" ? "TROUSER" : "SHIRT",
+          qty: {},
+          shirtSleeveQty: { FULL: {}, HALF: {}, THREE_QUARTER: {} },
+        };
+      })
+    );
+  }
+
+  function attachDesignFile(uid: string, f: File | undefined) {
+    setError("");
+    if (!f) return;
+    if (!ALLOWED_TYPES.includes(f.type)) {
+      setError("Design must be JPG, PNG or PDF");
+      return;
+    }
+    if (f.size > MAX_FILE_MB * 1024 * 1024) {
+      setError(`File must be ${MAX_FILE_MB} MB or smaller`);
+      return;
+    }
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.uid !== uid) return it;
+        if (it.preview) URL.revokeObjectURL(it.preview);
+        return {
+          ...it,
+          file: f,
+          preview: f.type === "application/pdf" ? null : URL.createObjectURL(f),
+        };
+      })
+    );
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>, uid: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverUid(null);
+    const f = e.dataTransfer.files?.[0];
+    attachDesignFile(uid, f);
+  }
+
+  function addItemRow() {
+    const next = makeBlankItem();
+    setItems((prev) => [...prev, next]);
+    setActiveIdx(items.length);
+    setError("");
+  }
+
+  function removeItemRow(idx: number) {
+    if (items.length <= 1) return;
+    const target = items[idx];
+    if (target?.preview) URL.revokeObjectURL(target.preview);
+    const next = items.filter((_, i) => i !== idx);
+    setItems(next);
+    setActiveIdx(Math.min(activeIdx, next.length - 1));
+    setError("");
+  }
+
+  // ---- Quantity calculations per item ----
+  function computeItemQuantities(it: OrderItemDraft): {
+    totalPieces: number;
+    sleeveBreakdowns: { sleeve: string | null; sizes: Record<string, number>; count: number }[];
+  } {
+    const chartDef = CAT.sizeCharts.find((c) => c.code === it.chart) ?? CAT.sizeCharts[0];
+
+    // Custom Chest/Length rows
+    if (it.chart === "CUSTOM") {
+      const customSizes: Record<string, number> = {};
+      for (const r of it.custom) {
+        const n = Number(r.qty);
+        if (r.chest.trim() && r.length.trim() && n > 0) {
+          const key = `Chest ${r.chest.trim()} / Length ${r.length.trim()}`;
+          customSizes[key] = (customSizes[key] ?? 0) + n;
+        }
+      }
+      const count = Object.values(customSizes).reduce((a, b) => a + b, 0);
+      return {
+        totalPieces: count,
+        sleeveBreakdowns: [
+          {
+            sleeve: needsSleeve(it.product) ? (it.product === "SHIRT" ? "HALF" : it.sleeve || null) : null,
+            sizes: customSizes,
+            count,
+          },
+        ],
+      };
+    }
+
+    // Shirt: Full, Half, and 3/4 Sleeves entered in one grid
+    if (it.product === "SHIRT") {
+      const breakdowns: { sleeve: string | null; sizes: Record<string, number>; count: number }[] = [];
+      let totalPieces = 0;
+      for (const slv of SHIRT_MULTI_SLEEVES) {
+        const rowMap = it.shirtSleeveQty[slv] ?? {};
+        const sizes: Record<string, number> = {};
+        let count = 0;
+        for (const s of chartDef.sizes) {
+          const n = Number(rowMap[s]);
+          if (n > 0) {
+            sizes[s] = n;
+            count += n;
+          }
+        }
+        if (count > 0) {
+          breakdowns.push({ sleeve: slv, sizes, count });
+          totalPieces += count;
+        }
+      }
+      return { totalPieces, sleeveBreakdowns: breakdowns };
+    }
+
+    // Standard single-sleeve or non-sleeve garment
+    const sizes: Record<string, number> = {};
+    let count = 0;
+    for (const s of chartDef.sizes) {
+      const n = Number(it.qty[s]);
+      if (n > 0) {
+        sizes[s] = n;
+        count += n;
+      }
+    }
+    return {
+      totalPieces: count,
+      sleeveBreakdowns: [
+        {
+          sleeve: needsSleeve(it.product) ? it.sleeve || null : null,
+          sizes,
+          count,
+        },
+      ],
+    };
+  }
+
+  const grandTotalPieces = useMemo(
+    () => items.reduce((sum, it) => sum + computeItemQuantities(it).totalPieces, 0),
+    [items]
+  );
+
+  // ---- Validation ----
+  function validateClientStep(): string {
+    if (!teamName.trim()) return "Select or enter the Client / Party name first";
+    if (!baseArticleNo.trim()) return "Enter the Order / Article No first";
+    return "";
+  }
+
+  function validateItem(it: OrderItemDraft, label: string): string {
+    if (!it.product) return `${label}: Select the item type (Shirt, Trouser, Cap, etc.)`;
+    if (!it.file) return `${label}: Upload the design image first before setting details`;
+    if (!it.fabric) return `${label}: Select the fabric`;
+    if (it.gsm === null && !it.quality) return `${label}: Select GSM or Quality Code`;
+    if (needsNeck(it.product) && !it.neck) return `${label}: Select the neck design`;
+    if (needsSleeve(it.product) && it.product !== "SHIRT" && !it.sleeve) {
+      return `${label}: Select the sleeve type`;
+    }
+    if (!it.print) return `${label}: Select the print / sublimation work`;
+    if (!it.area) return `${label}: Select the print area / style`;
+    if (!it.colour) return `${label}: Select the colour`;
+    if (!it.stitching) return `${label}: Select the stitching type`;
+
+    if (
+      it.chart === "CUSTOM" &&
+      it.custom.some(
+        (r) =>
+          (r.chest || r.length || r.qty) &&
+          !(r.chest.trim() && r.length.trim() && Number(r.qty) > 0)
+      )
+    ) {
+      return `${label}: Fill Chest, Length and Quantity on each custom size row`;
+    }
+
+    const { totalPieces } = computeItemQuantities(it);
+    if (totalPieces <= 0) {
+      return it.product === "SHIRT"
+        ? `${label}: Enter quantities in at least one sleeve row (Full, Half, or 3/4)`
+        : `${label}: Enter quantity for at least one size`;
+    }
+    return "";
+  }
+
+  function confirmClientAndProceed() {
+    const err = validateClientStep();
+    if (err) {
+      setError(err);
+      return;
+    }
+    setError("");
+    setClientConfirmed(true);
+  }
+
+  async function submitAllItems() {
+    const clientErr = validateClientStep();
+    if (clientErr) {
+      setClientConfirmed(false);
+      setError(clientErr);
+      return;
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const label = `Item #${i + 1}${items[i].product ? ` (${en("products", items[i].product)})` : ""}`;
+      const err = validateItem(items[i], label);
+      if (err) {
+        setActiveIdx(i);
+        setError(err);
+        return;
+      }
+    }
+
+    // Build flattened sub-orders (each item + each active shirt sleeve becomes a pipeline project)
+    const payloads: Parameters<typeof createOrder>[0][] = [];
+    items.forEach((it, itemIdx) => {
+      const { sleeveBreakdowns } = computeItemQuantities(it);
+      sleeveBreakdowns.forEach((sb) => {
+        const suffixParts: string[] = [];
+        if (items.length > 1) suffixParts.push(`${itemIdx + 1}`);
+        if (it.product === "SHIRT" && sleeveBreakdowns.length > 1 && sb.sleeve) {
+          suffixParts.push(
+            sb.sleeve === "FULL" ? "FULL" : sb.sleeve === "HALF" ? "HALF" : "3Q"
+          );
+        }
+        const articleNo =
+          suffixParts.length > 0
+            ? `${baseArticleNo.trim()}-${suffixParts.join("-")}`
+            : baseArticleNo.trim();
+
+        payloads.push({
+          articleNo,
+          teamName: teamName.trim(),
+          productType: it.product,
+          fabric: it.fabric,
+          gsm: it.gsm,
+          qualityCode: it.quality,
+          neckDesign: allowsNeck(it.product) ? it.neck || null : null,
+          sleeveType: needsSleeve(it.product) ? sb.sleeve : null,
+          printWork: it.print,
+          printArea: it.area,
+          addOns: it.addOns,
+          colour: it.colour,
+          sizeChart: it.chart,
+          sizeQuantities: sb.sizes,
+          stitching: it.stitching,
+          design: it.file!,
+          fieldOrderId: payloads.length === 0 ? fieldOrder?.id ?? null : null,
+        });
+      });
+    });
+
+    setSaving(true);
+    setError("");
+    try {
+      let firstCreated: Project | null = null;
+      for (let i = 0; i < payloads.length; i++) {
+        setSaveProgress(`Sending ${i + 1} of ${payloads.length} to pipeline…`);
+        const created = await createOrder(payloads[i]);
+        if (!firstCreated) firstCreated = created;
+      }
+      if (firstCreated) onCreated(firstCreated);
+    } catch (err) {
+      setError((err as Error).message);
+      setSaving(false);
+      setSaveProgress("");
+    }
+  }
+
+  const chartDef = CAT.sizeCharts.find((c) => c.code === current.chart) ?? CAT.sizeCharts[0];
+  const currentStats = computeItemQuantities(current);
+  const isDesignUploaded = Boolean(current.file);
+
+  return (
+    <Modal wide>
+      {/* Top Header */}
+      <div className="mb-3 flex items-center justify-between gap-3 border-b pb-3">
+        <div>
+          <h2 className="text-2xl font-bold">
+            <Bi t={L.createProject} />
+          </h2>
+          <p className="text-sm text-slate-500">
+            1. Client &amp; Order No → 2. Add Items &amp; Upload Design → 3. Item Properties &amp; Sizes
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={saving}
+          className="rounded-lg px-3 py-1 text-2xl text-slate-400 hover:text-slate-700"
+          aria-label="Close"
+        >
+          ×
+        </button>
+      </div>
+
+      {fieldOrder && (
+        <div className="mb-4 rounded-xl border-2 border-emerald-300 bg-emerald-50 p-3">
+          <div className="mb-1 text-sm font-bold text-emerald-800">
+            Field order — follow these details:
+          </div>
+          <FieldOrderCard o={fieldOrder} compact />
+        </div>
+      )}
+
+      {/* =====================================================================
+          STEP 1: CLIENT SELECTION / ADD NEW CLIENT + ORDER ARTICLE NO
+         ===================================================================== */}
+      {!clientConfirmed ? (
+        <div className="space-y-5 rounded-2xl border-2 border-indigo-200 bg-indigo-50/40 p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xl font-bold text-indigo-800">
+              Step 1: Select or Add Client / Party
+            </h3>
+            <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setClientMode("SELECT");
+                  setError("");
+                }}
+                disabled={existingClients.length === 0}
+                className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${
+                  clientMode === "SELECT"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-600 disabled:opacity-40"
+                }`}
+              >
+                Existing Client ({existingClients.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setClientMode("NEW");
+                  setTeamName("");
+                  setError("");
+                }}
+                className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${
+                  clientMode === "NEW" ? "bg-indigo-600 text-white" : "text-slate-600"
+                }`}
+              >
+                + Add New Client
+              </button>
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <FieldLabel t={L.teamName} required />
+              {clientMode === "SELECT" && existingClients.length > 0 ? (
+                <select
+                  className={selectCls}
+                  value={teamName}
+                  onChange={(e) => {
+                    setTeamName(e.target.value);
+                    setError("");
+                  }}
+                >
+                  <option value="">-- Choose Existing Client --</option>
+                  {existingClients.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className={inputCls}
+                  value={teamName}
+                  onChange={(e) => {
+                    setTeamName(e.target.value);
+                    setError("");
+                  }}
+                  placeholder="Enter new client / party name (e.g. MD Sports)"
+                  maxLength={100}
+                  autoFocus
+                />
+              )}
+            </div>
+
+            <div>
+              <FieldLabel t={L.articleNo} required />
+              <input
+                className={inputCls}
+                value={baseArticleNo}
+                onChange={(e) => {
+                  setBaseArticleNo(e.target.value);
+                  setError("");
+                }}
+                placeholder="e.g. SS-102"
+                maxLength={40}
+              />
+            </div>
+          </div>
+
+          {error && (
+            <p className="rounded-lg bg-red-50 px-4 py-2.5 text-base font-medium text-red-700">
+              {error}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border-2 border-slate-300 px-6 py-3 font-semibold hover:bg-slate-50"
+            >
+              <Bi t={L.cancel} />
+            </button>
+            <button
+              type="button"
+              onClick={confirmClientAndProceed}
+              className="rounded-xl bg-indigo-600 px-7 py-3 font-bold text-white hover:bg-indigo-700"
+            >
+              Continue to Order Items →
+            </button>
+          </div>
+        </div>
+      ) : (
+        /* =====================================================================
+           STEP 2+: CLIENT SUMMARY BAR + MULTI-ITEM ORDER BUILDER
+           ===================================================================== */
+        <div className="space-y-4">
+          {/* Compact Client / Order Header Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-4 text-base">
+              <span>
+                <span className="text-slate-500">Client:</span>{" "}
+                <strong className="text-slate-900">{teamName}</strong>
+              </span>
+              <span>
+                <span className="text-slate-500">Order / Article No:</span>{" "}
+                <strong className="text-indigo-700">{baseArticleNo}</strong>
+              </span>
+              <span>
+                <span className="text-slate-500">Order Total:</span>{" "}
+                <strong className="text-emerald-700">
+                  {grandTotalPieces.toLocaleString()} pcs ({items.length}{" "}
+                  {items.length === 1 ? "item" : "items"})
+                </strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setClientConfirmed(false)}
+              disabled={saving}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              Change Client / No
+            </button>
+          </div>
+
+          {/* Multi-Item Tabs Bar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+            {items.map((it, idx) => {
+              const active = idx === activeIdx;
+              const stats = computeItemQuantities(it);
+              const title = it.product ? en("products", it.product) : `Item ${idx + 1}`;
+              return (
+                <div
+                  key={it.uid}
+                  className={`flex items-center rounded-xl border-2 transition ${
+                    active
+                      ? "border-indigo-600 bg-indigo-600 text-white"
+                      : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveIdx(idx);
+                      setError("");
+                    }}
+                    className="px-3.5 py-2 text-left text-sm font-bold"
+                  >
+                    <span>
+                      #{idx + 1} {title}
+                    </span>
+                    <span
+                      className={`ml-2 rounded-md px-1.5 py-0.5 text-xs ${
+                        active ? "bg-indigo-500 text-white" : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {it.file ? "IMG ✓" : "No Img"} · {stats.totalPieces} pcs
+                    </span>
+                  </button>
+                  {items.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeItemRow(idx)}
+                      disabled={saving}
+                      title="Remove item"
+                      className={`pr-2.5 text-lg font-bold ${
+                        active ? "text-indigo-200 hover:text-white" : "text-slate-400 hover:text-red-600"
+                      }`}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={addItemRow}
+              disabled={saving}
+              className="rounded-xl border-2 border-dashed border-indigo-400 bg-indigo-50 px-4 py-2 text-sm font-bold text-indigo-700 hover:bg-indigo-100"
+            >
+              + Add Another Item (Shirt / Trouser / Cap…)
+            </button>
+          </div>
+
+          {/* =================================================================
+              ACTIVE ITEM WORKSPACE
+              A. Choose Product Type
+              B. Upload Design Image FIRST (Drag & Drop + File Picker)
+              C. Dropdowns & Sizes (Unlocked once Design Image is uploaded)
+             ================================================================= */}
+          <div className="space-y-5 rounded-2xl border border-slate-200 bg-white p-4">
+            {/* A. Product Type Dropdown + Design Upload First */}
+            <div className="grid gap-4 md:grid-cols-2">
+              <div>
+                <FieldLabel t={OL.productType} required />
+                <select
+                  className={selectCls}
+                  value={current.product}
+                  onChange={(e) => changeProduct(current.uid, e.target.value)}
+                >
+                  <option value="">-- Select Garment / Item --</option>
+                  {CAT.products.map((p) => (
+                    <option key={p.code} value={p.code}>
+                      {p.en} ({p.ur})
+                    </option>
+                  ))}
+                </select>
+                {current.product && current.fabric && (current.gsm || current.quality) && (
+                  <p className="mt-2 rounded-lg bg-slate-100 px-3 py-1.5 text-sm font-semibold text-slate-700">
+                    {en("products", current.product)} ·{" "}
+                    {fabricLine({
+                      fabric: current.fabric,
+                      gsm: current.gsm,
+                      qualityCode: current.quality,
+                    })}
+                  </p>
+                )}
+              </div>
+
+              {/* B. Mandatory Design Upload FIRST (Drag & Drop + Existing File Picker) */}
+              <div>
+                <FieldLabel t={L.designImage} required />
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.pdf"
+                  hidden
+                  onChange={(e) => {
+                    attachDesignFile(current.uid, e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (dragOverUid !== current.uid) setDragOverUid(current.uid);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragOverUid(null);
+                  }}
+                  onDrop={(e) => handleDrop(e, current.uid)}
+                  onClick={() => fileInputRef.current?.click()}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
+                  }}
+                  className={`flex cursor-pointer items-center gap-4 rounded-xl border-2 border-dashed p-3.5 transition ${
+                    dragOverUid === current.uid
+                      ? "border-indigo-600 bg-indigo-50"
+                      : current.file
+                      ? "border-emerald-400 bg-emerald-50/40"
+                      : "border-amber-400 bg-amber-50/40 hover:bg-slate-50"
+                  }`}
+                >
+                  {current.preview ? (
+                    <img
+                      src={current.preview}
+                      alt="Design preview"
+                      className="h-16 w-16 rounded-lg border object-cover"
+                    />
+                  ) : (
+                    <div className="grid h-16 w-16 shrink-0 place-items-center rounded-lg bg-white text-2xl shadow-sm">
+                      {current.file ? "PDF" : "📥"}
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    {current.file ? (
+                      <>
+                        <div className="truncate font-bold text-slate-900">{current.file.name}</div>
+                        <div className="text-xs font-semibold text-emerald-700">
+                          Design uploaded — click or drag a new file here to replace
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="font-bold text-slate-800">
+                          Drag &amp; drop design here, or click to browse
+                        </div>
+                        <div className="text-xs text-slate-600">
+                          Upload design image first to unlock item properties (JPG, PNG, PDF — max{" "}
+                          {MAX_FILE_MB} MB)
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* C. Properties Gate: Locked until product is chosen AND design image is uploaded */}
+            {!current.product ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 text-center text-slate-500">
+                Select an item type above (Shirt, Trouser, Cap, etc.) to begin.
+              </div>
+            ) : !isDesignUploaded ? (
+              <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-5 text-center font-semibold text-amber-900">
+                Upload the design image above (drag &amp; drop or click) to unlock Fabric, GSM,
+                Print / Sublimation, and Size options for{" "}
+                <strong>{en("products", current.product)}</strong>.
+              </div>
+            ) : (
+              <div className="space-y-5 border-t border-slate-200 pt-4">
+                {/* Dropdown Grid for Item Properties */}
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {/* Fabric */}
+                  <div>
+                    <FieldLabel t={OL.fabric} required />
+                    <select
+                      className={selectCls}
+                      value={current.fabric}
+                      onChange={(e) => updateItem(current.uid, { fabric: e.target.value })}
+                    >
+                      <option value="">-- Select Fabric --</option>
+                      {CAT.fabrics.map((f) => (
+                        <option key={f.code} value={f.code}>
+                          {f.en} ({f.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* GSM or Quality Code */}
+                  <div>
+                    <FieldLabel t={OL.gsmQuality} required />
+                    <select
+                      className={selectCls}
+                      value={
+                        current.gsm !== null
+                          ? `GSM:${current.gsm}`
+                          : current.quality
+                          ? `QUAL:${current.quality}`
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) {
+                          updateItem(current.uid, { gsm: null, quality: null });
+                        } else if (val.startsWith("GSM:")) {
+                          updateItem(current.uid, {
+                            gsmMode: "GSM",
+                            gsm: Number(val.slice(4)),
+                            quality: null,
+                          });
+                        } else if (val.startsWith("QUAL:")) {
+                          updateItem(current.uid, {
+                            gsmMode: "QUALITY",
+                            gsm: null,
+                            quality: val.slice(5),
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">-- Select GSM or Quality --</option>
+                      <optgroup label="GSM">
+                        {CAT.gsm.map((g) => (
+                          <option key={g} value={`GSM:${g}`}>
+                            {g} GSM
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Quality Code">
+                        {CAT.qualities.map((q) => (
+                          <option key={q.code} value={`QUAL:${q.code}`}>
+                            {q.en} ({q.ur})
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  {/* Print Work (Sublimation, Screen, Embroidery, DTF, HTV, Plain) */}
+                  <div>
+                    <FieldLabel t={OL.print} required />
+                    <select
+                      className={selectCls}
+                      value={current.print}
+                      onChange={(e) => updateItem(current.uid, { print: e.target.value })}
+                    >
+                      <option value="">-- Select Print / Sublimation --</option>
+                      {CAT.prints.map((pr) => (
+                        <option key={pr.code} value={pr.code}>
+                          {pr.en} ({pr.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Print Area (Front Print, Front + Back Print, Full Bazu, etc.) */}
+                  <div>
+                    <FieldLabel t={OL.printArea} required />
+                    <select
+                      className={selectCls}
+                      value={current.area}
+                      onChange={(e) => updateItem(current.uid, { area: e.target.value })}
+                    >
+                      <option value="">-- Select Front / Back / Style --</option>
+                      {areasFor(current.product).map((ar) => (
+                        <option key={ar.code} value={ar.code}>
+                          {ar.en} ({ar.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Colour */}
+                  <div>
+                    <FieldLabel t={OL.colour} required />
+                    <select
+                      className={selectCls}
+                      value={current.colour}
+                      onChange={(e) => updateItem(current.uid, { colour: e.target.value })}
+                    >
+                      <option value="">-- Select Colour --</option>
+                      {CAT.colours.map((col) => (
+                        <option key={col.code} value={col.code}>
+                          {col.en} ({col.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Stitching */}
+                  <div>
+                    <FieldLabel t={OL.stitching} required />
+                    <select
+                      className={selectCls}
+                      value={current.stitching}
+                      onChange={(e) => updateItem(current.uid, { stitching: e.target.value })}
+                    >
+                      <option value="">-- Select Stitching --</option>
+                      {CAT.stitching.map((st) => (
+                        <option key={st.code} value={st.code}>
+                          {st.en} ({st.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Neck Design (where applicable) */}
+                  {allowsNeck(current.product) && (
+                    <div>
+                      <FieldLabel t={OL.neck} required={needsNeck(current.product)} />
+                      <select
+                        className={selectCls}
+                        value={current.neck}
+                        onChange={(e) => updateItem(current.uid, { neck: e.target.value })}
+                      >
+                        <option value="">
+                          {needsNeck(current.product)
+                            ? "-- Select Neck Design --"
+                            : "-- Optional Neck Design --"}
+                        </option>
+                        {CAT.necks.map((nk) => (
+                          <option key={nk.code} value={nk.code}>
+                            {nk.en} ({nk.ur})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Sleeve Dropdown for non-Shirt sleeved garments (Upper, Hoodie, etc.) */}
+                  {needsSleeve(current.product) && current.product !== "SHIRT" && (
+                    <div>
+                      <FieldLabel t={OL.sleeve} required />
+                      <select
+                        className={selectCls}
+                        value={current.sleeve}
+                        onChange={(e) => updateItem(current.uid, { sleeve: e.target.value })}
+                      >
+                        <option value="">-- Select Sleeve --</option>
+                        {CAT.sleeves.map((sl) => (
+                          <option key={sl.code} value={sl.code}>
+                            {sl.en} ({sl.ur})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Size Chart Dropdown */}
+                  <div>
+                    <FieldLabel t={OL.sizeChart} required />
+                    <select
+                      className={selectCls}
+                      value={current.chart}
+                      onChange={(e) =>
+                        updateItem(current.uid, {
+                          chart: e.target.value,
+                          qty: {},
+                          shirtSleeveQty: { FULL: {}, HALF: {}, THREE_QUARTER: {} },
+                        })
+                      }
+                    >
+                      {CAT.sizeCharts.map((sc) => (
+                        <option key={sc.code} value={sc.code}>
+                          {sc.en} ({sc.ur})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Add-ons (optional multi-select checkboxes) */}
+                {addOnsFor(current.product).length > 0 && (
+                  <div>
+                    <FieldLabel t={OL.addOns} />
+                    <div className="flex flex-wrap gap-2">
+                      {addOnsFor(current.product).map((a) => {
+                        const checked = current.addOns.includes(a.code);
+                        return (
+                          <label
+                            key={a.code}
+                            className={`flex cursor-pointer items-center gap-2 rounded-xl border-2 px-3 py-1.5 text-sm font-medium ${
+                              checked
+                                ? "border-indigo-600 bg-indigo-50 text-indigo-900"
+                                : "border-slate-300 hover:bg-slate-50"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                updateItem(current.uid, {
+                                  addOns: checked
+                                    ? current.addOns.filter((x) => x !== a.code)
+                                    : [...current.addOns, a.code],
+                                })
+                              }
+                            />
+                            <span>
+                              {a.en} ({a.ur})
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* =============================================================
+                    SIZE & QUANTITY MATRIX
+                    - For SHIRT: Full Sleeve, Half Sleeve, and 3/4 (Quarter) Sleeve
+                      all shown together in one matrix with sizes.
+                    - For Other Items: Standard size quantity inputs or Custom rows.
+                   ============================================================= */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="mb-2 flex items-center justify-between">
+                    <FieldLabel t={OL.qtyPerSize} required />
+                    <span className="text-base font-bold text-indigo-700">
+                      Item Subtotal: {currentStats.totalPieces.toLocaleString()} pcs
+                    </span>
+                  </div>
+
+                  {current.chart === "CUSTOM" ? (
+                    <div className="space-y-2">
+                      {current.custom.map((r, i) => (
+                        <div key={i} className="grid grid-cols-[1fr_1fr_1fr_auto] items-end gap-2">
+                          {(["chest", "length", "qty"] as const).map((k) => (
+                            <label key={k}>
+                              <span className="text-xs font-semibold text-slate-500">
+                                <Bi
+                                  t={
+                                    k === "chest"
+                                      ? OL.chest
+                                      : k === "length"
+                                      ? OL.length
+                                      : L.quantity
+                                  }
+                                />
+                              </span>
+                              <input
+                                className={inputCls}
+                                inputMode={k === "qty" ? "numeric" : "decimal"}
+                                maxLength={k === "qty" ? 5 : 6}
+                                value={r[k]}
+                                onChange={(e) => {
+                                  const v =
+                                    k === "qty"
+                                      ? e.target.value.replace(/\D/g, "")
+                                      : e.target.value.replace(/[^\d.]/g, "");
+                                  updateItem(current.uid, {
+                                    custom: current.custom.map((x, j) =>
+                                      j === i ? { ...x, [k]: v } : x
+                                    ),
+                                  });
+                                }}
+                              />
+                            </label>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateItem(current.uid, {
+                                custom:
+                                  current.custom.length > 1
+                                    ? current.custom.filter((_, j) => j !== i)
+                                    : current.custom,
+                              })
+                            }
+                            className="mb-1 rounded-lg px-3 py-2 text-xl text-slate-400 hover:text-red-600"
+                            aria-label="Remove row"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItem(current.uid, {
+                            custom: [...current.custom, { chest: "", length: "", qty: "" }],
+                          })
+                        }
+                        className="rounded-xl border-2 border-dashed border-slate-400 bg-white px-4 py-1.5 text-sm font-semibold hover:bg-slate-50"
+                      >
+                        <Bi t={OL.addRow} />
+                      </button>
+                    </div>
+                  ) : current.product === "SHIRT" ? (
+                    /* Unified Full / Half / Quarter (3/4) Sleeve x Size Matrix */
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[600px] border-collapse text-center">
+                        <thead>
+                          <tr className="border-b border-slate-300 text-xs font-bold uppercase text-slate-600">
+                            <th className="py-2 pr-3 text-left">Sleeve Option</th>
+                            {chartDef.sizes.map((s) => (
+                              <th key={s} className="px-1.5 py-2">
+                                {s}
+                              </th>
+                            ))}
+                            <th className="py-2 pl-3 text-right">Row Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {SHIRT_MULTI_SLEEVES.map((slvCode) => {
+                            const rowMap = current.shirtSleeveQty[slvCode] ?? {};
+                            const rowSum = chartDef.sizes.reduce(
+                              (acc, s) => acc + (Number(rowMap[s]) || 0),
+                              0
+                            );
+                            const label =
+                              slvCode === "FULL"
+                                ? "Full Sleeve (فل بازو)"
+                                : slvCode === "HALF"
+                                ? "Half Sleeve (ہاف بازو)"
+                                : "Quarter / 3/4 Sleeve (تین چوتھائی)";
+                            return (
+                              <tr key={slvCode} className="bg-white">
+                                <td className="py-2 pr-3 text-left text-sm font-bold text-slate-800">
+                                  {label}
+                                </td>
+                                {chartDef.sizes.map((s) => (
+                                  <td key={s} className="p-1">
+                                    <input
+                                      className="w-14 rounded-lg border border-slate-300 px-1 py-1.5 text-center text-sm font-semibold outline-none focus:border-indigo-600"
+                                      inputMode="numeric"
+                                      maxLength={5}
+                                      placeholder="0"
+                                      value={rowMap[s] ?? ""}
+                                      onChange={(e) => {
+                                        const val = e.target.value.replace(/\D/g, "");
+                                        updateItem(current.uid, {
+                                          shirtSleeveQty: {
+                                            ...current.shirtSleeveQty,
+                                            [slvCode]: {
+                                              ...rowMap,
+                                              [s]: val,
+                                            },
+                                          },
+                                        });
+                                      }}
+                                    />
+                                  </td>
+                                ))}
+                                <td className="py-2 pl-3 text-right text-sm font-bold text-slate-700">
+                                  {rowSum}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    /* Standard Size Row for Trouser, Cap, Nikar, Upper, etc. */
+                    <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+                      {chartDef.sizes.map((s) => (
+                        <label key={s} className="text-center">
+                          <div className="mb-1 text-sm font-bold text-slate-600">{s}</div>
+                          <input
+                            className="w-full rounded-xl border-2 border-slate-300 bg-white px-1 py-2 text-center text-base font-semibold outline-none focus:border-indigo-600"
+                            inputMode="numeric"
+                            maxLength={5}
+                            placeholder="0"
+                            value={current.qty[s] ?? ""}
+                            onChange={(e) =>
+                              updateItem(current.uid, {
+                                qty: {
+                                  ...current.qty,
+                                  [s]: e.target.value.replace(/\D/g, ""),
+                                },
+                              })
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Warning Banner */}
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
+            ⚠ <BiStack t={L.confirmWarn} />
+          </div>
+
+          {error && (
+            <p className="rounded-lg bg-red-50 px-4 py-3 text-base font-medium text-red-700">
+              {error}
+            </p>
+          )}
+
+          {/* Footer Submit Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-xl border-2 border-slate-300 px-6 py-3.5 text-base font-semibold hover:bg-slate-50"
+            >
+              <Bi t={L.cancel} />
+            </button>
+
+            <button
+              type="button"
+              onClick={submitAllItems}
+              disabled={saving}
+              className="rounded-xl bg-green-600 px-8 py-3.5 text-lg font-bold text-white shadow hover:bg-green-700 disabled:opacity-60"
+            >
+              {saving ? (
+                saveProgress || "Sending…"
+              ) : (
+                <>
+                  <Bi t={L.sendToPipeline} /> ({grandTotalPieces.toLocaleString()} pcs)
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
